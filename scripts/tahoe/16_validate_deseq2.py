@@ -65,15 +65,23 @@ def main() -> None:
             FROM read_parquet('{tahoe_pq}')
             WHERE Cell_Name_Vevo = '{v["cell_line"]}'
               AND drug = '{v["drug"]}'
-              AND concentration = {v["concentration"]}"""
-    ).fetch_df().drop_duplicates("gene_name").set_index("gene_name")
+              AND plate = '{v["plate"].removeprefix("plate")}'
+              AND abs(concentration - {v["concentration"]}) < 1e-6"""
+    ).fetch_df().set_index("gene_name")
+    if theirs.empty or not theirs.index.is_unique:
+        raise SystemExit(
+            f"Expected one published contrast for {v['cell_line']} {v['drug']} "
+            f"{v['concentration']} uM on {v['plate']}, found {len(theirs)} rows "
+            f"over {theirs.index.nunique()} genes. Check the validation block "
+            "in config/config.yaml.")
 
     j = ours.join(theirs, how="inner").dropna(subset=["lfc_ours", "lfc_tahoe"])
     print(f"\ngenes comparable: {len(j):,}")
 
-    # Restrict the headline correlation to genes Tahoe calls significant: the
-    # bulk of the transcriptome is noise around zero in both runs and would
-    # inflate agreement without demonstrating anything.
+    # Report both. Most of the transcriptome is noise around zero in both runs,
+    # which pulls the all-genes correlation down. The Tahoe-significant subset
+    # is selected on the published values, so its correlation is the upper
+    # bound and its sign agreement is close to guaranteed.
     sig = j[j["padj_tahoe"] <= cfg["adj_p"]]
     out = {}
     for label, sub in (("all genes", j), ("Tahoe-significant", sig)):

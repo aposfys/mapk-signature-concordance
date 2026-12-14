@@ -1,19 +1,21 @@
+# Same pins as requirements.txt, minus snakemake and pytest.
+# tests/test_repo_consistency.py fails if the two lists drift apart.
 channels:
   - conda-forge
 dependencies:
   - python=3.12
   - pip
-  - pyarrow
-  - duckdb
-  - pandas
-  - numpy
-  - scipy
-  - matplotlib
-  - pyyaml
-  - rdkit
   - pip:
-      - huggingface_hub
-      - decoupler>=2.2
-      - scanpy
-      - anndata
-      - pydeseq2
+      - anndata==0.13.3.post0
+      - decoupler==2.2.0
+      - duckdb==1.5.5
+      - huggingface_hub==1.29.0
+      - matplotlib==3.11.1
+      - numpy==2.5.2
+      - pandas==3.0.5
+      - pyarrow==25.0.1
+      - pydeseq2==0.5.4
+      - PyYAML==6.0.3
+      - rdkit==2026.3.5
+      - scanpy==1.12.4
+      - scipy==1.18.1

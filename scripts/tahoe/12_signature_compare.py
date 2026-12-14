@@ -20,6 +20,11 @@ Concordance is Spearman rho between reference and test log2 fold changes,
 restricted to reference signature genes, with an empirical null from random
 gene sets of equal size.
 
+Each plate is scored on its own. Tahoe ran some contrasts on two plates, and
+the difference between the two rho values of one contrast is the only direct
+measure here of how far a single rho moves for reasons other than biology.
+Contrasts with fewer than `min_cells` treated or control cells are left out.
+
 Usage: 12_signature_compare.py <micro_dea_tsv> <tahoe_parquet> <config_yaml>
                                <out_tsv> <out_png>
        12_signature_compare.py --from-table <signature_concordance_tsv> <out_png>
@@ -38,7 +43,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yaml
-from scipy.stats import mannwhitneyu, spearmanr
+from scipy.stats import false_discovery_control, mannwhitneyu, spearmanr
 
 RNG = np.random.default_rng(0)
 N_PERM = 2000
@@ -81,19 +86,26 @@ def main() -> None:
         f"'{c}'" for c in tcfg["braf_mutant_lines"] + tcfg["braf_wildtype_lines"]
     )
     tahoe = con.execute(
-        f"""SELECT Cell_Name_Vevo AS cell, drug, concentration, gene_name,
-                   log2FoldChange, padj
+        f"""SELECT Cell_Name_Vevo AS cell, drug, concentration, plate, gene_name,
+                   log2FoldChange, n_cells_trt, n_cells_ctrl
             FROM read_parquet('{tahoe_pq}')
             WHERE Cell_Name_Vevo IN ({lines})"""
     ).fetch_df()
+    min_cells = cfg["min_cells"]
 
     genotype = {c: "BRAF-V600E" for c in tcfg["braf_mutant_lines"]}
     genotype.update({c: "BRAF-WT (NRAS)" for c in tcfg["braf_wildtype_lines"]})
     drug_class = {d: "RAF inhibitor" for d in tcfg["raf_inhibitors"]}
     drug_class.update({d: "MEK inhibitor" for d in tcfg["mek_inhibitors"]})
 
-    rows = []
-    for (cell, drug, conc), grp in tahoe.groupby(["cell", "drug", "concentration"]):
+    rows, dropped = [], []
+    for (cell, drug, conc, plate), grp in tahoe.groupby(
+            ["cell", "drug", "concentration", "plate"]):
+        n_trt, n_ctrl = int(grp["n_cells_trt"].iloc[0]), int(grp["n_cells_ctrl"].iloc[0])
+        if min(n_trt, n_ctrl) < min_cells:
+            dropped.append(f"{cell} {drug} {conc:g}uM plate {plate} "
+                           f"({n_trt} treated, {n_ctrl} control cells)")
+            continue
         test = grp.dropna(subset=["log2FoldChange"]).drop_duplicates("gene_name")
         test = test.set_index("gene_name")["log2FoldChange"]
         shared = ref.index.intersection(test.index)
@@ -108,6 +120,9 @@ def main() -> None:
                 drug=drug,
                 drug_class=drug_class.get(drug, "?"),
                 concentration=conc,
+                plate=plate,
+                n_cells_trt=n_trt,
+                n_cells_ctrl=n_ctrl,
                 n_genes=len(shared),
                 spearman_rho=r.statistic,
                 p_value=r.pvalue,
@@ -117,13 +132,42 @@ def main() -> None:
         )
 
     res = pd.DataFrame(rows).sort_values("spearman_rho", ascending=False)
+    # Benjamini-Hochberg over every scored contrast, not only the ones reported.
+    res["q_empirical"] = false_discovery_control(res["p_empirical"])
     for f in (out_tsv, out_png):
         Path(f).parent.mkdir(parents=True, exist_ok=True)
     res.to_csv(out_tsv, sep="\t", index=False)
 
+    if dropped:
+        print(f"\nLeft out, fewer than {min_cells} cells:")
+        for d in dropped:
+            print(f"  {d}")
     report(res)
     plot_dose_response(res, out_png)
     print(f"\nWrote {out_tsv} and {out_png}")
+
+
+CONTRAST = ["cell", "genotype", "drug", "drug_class", "concentration"]
+
+
+def per_contrast(res: pd.DataFrame) -> pd.DataFrame:
+    """One row per line, drug and dose. A contrast run on two plates gets the
+    mean of its two rho values and the larger of its two p and q values."""
+    return res.groupby(CONTRAST, as_index=False).agg(
+        spearman_rho=("spearman_rho", "mean"),
+        p_empirical=("p_empirical", "max"),
+        q_empirical=("q_empirical", "max"),
+        n_plates=("spearman_rho", "size"),
+    )
+
+
+def plate_spread(res: pd.DataFrame) -> pd.Series:
+    """Absolute rho difference between plates, for contrasts run on more than one.
+
+    Same line, drug and dose, different plate and DMSO controls. This is the
+    yardstick for how large a rho difference has to be before it means much."""
+    rho = res.groupby(CONTRAST)["spearman_rho"]
+    return (rho.max() - rho.min())[rho.size() > 1]
 
 
 def raf_top_dose(res: pd.DataFrame) -> pd.DataFrame:
@@ -131,6 +175,7 @@ def raf_top_dose(res: pd.DataFrame) -> pd.DataFrame:
 
     GSE42872 used 10 uM and the highest Tahoe dose is 5 uM, so this is the
     closest available comparison, not a dose-matched one."""
+    res = per_contrast(res)
     raf = res[res["drug_class"] == "RAF inhibitor"]
     top = raf.loc[raf.groupby(["cell", "drug"])["concentration"].idxmax()]
     return top.sort_values(["genotype", "cell", "drug"])
@@ -141,7 +186,9 @@ def genotype_contrast(res: pd.DataFrame) -> dict:
 
     The one-sided Mann-Whitney test asks whether the mutant lines score higher.
     With three contrasts in the control arm it has little power, so the p value
-    is reported alongside the per-drug values rather than instead of them."""
+    is reported alongside the per-drug values rather than instead of them. The
+    contrasts are also not independent: the mutant arm is three drugs in three
+    lines and the control arm is three drugs in one line."""
     top = raf_top_dose(res)
     mut = top.loc[top["genotype"] == "BRAF-V600E", "spearman_rho"]
     wt = top.loc[top["genotype"] == "BRAF-WT (NRAS)", "spearman_rho"]
@@ -161,13 +208,19 @@ def report(res: pd.DataFrame) -> None:
     for _, r in top.iterrows():
         print(f"  {r['cell']:<11} [{r['genotype']:<14}] {r['drug']:<12} "
               f"{r['concentration']:g}uM  rho {r['spearman_rho']:+.3f}  "
-              f"p_emp {r['p_empirical']:.4f}")
+              f"p_emp {r['p_empirical']:.4f}  q {r['q_empirical']:.4f}")
     s = genotype_contrast(res)
     print(f"  BRAF-V600E    median rho = {s['median_mutant']:.3f} (n={s['n_mutant']})")
     print(f"  BRAF-WT/NRAS  median rho = {s['median_nras']:.3f} (n={s['n_nras']})")
     print(f"  one-sided Mann-Whitney p = {s['mwu_p_one_sided']:.3f}")
 
-    vem = res[res["drug"] == "Vemurafenib"]
+    spread = plate_spread(res)
+    if len(spread):
+        print(f"\nPlate replicates: {len(spread)} contrasts run on two plates, "
+              f"|rho difference| median {spread.median():.3f}, max {spread.max():.3f}")
+
+    vem = per_contrast(res)
+    vem = vem[vem["drug"] == "Vemurafenib"]
     print("\nVemurafenib dose-response (Spearman rho):")
     for cell, grp in vem.groupby("cell"):
         g = grp.sort_values("concentration")
@@ -191,9 +244,9 @@ def plot_dose_response(res: pd.DataFrame, out_png: str) -> None:
 
     Each point is the median over the drugs of that class tested at that dose,
     so a point can rest on one to four contrasts."""
+    res = per_contrast(res)
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 5.0), sharey=True)
-    panels = [("RAF inhibitor", "upper left"), ("MEK inhibitor", "lower right")]
-    for ax, (cls, legend_loc) in zip(axes, panels):
+    for ax, cls in zip(axes, ("RAF inhibitor", "MEK inhibitor")):
         sub = res[res["drug_class"] == cls]
         for (cell, geno), grp in sub.groupby(["cell", "genotype"]):
             g = grp.groupby("concentration")["spearman_rho"].median().sort_index()
@@ -208,7 +261,7 @@ def plot_dose_response(res: pd.DataFrame, out_png: str) -> None:
         ax.axhline(0, color="black", lw=0.8, ls=":")
         ax.set_xlabel("concentration (µM, log scale)")
         ax.set_title(f"{cls}s (median across drugs)")
-        ax.legend(frameon=False, fontsize=8.5, loc=legend_loc)
+    axes[0].legend(frameon=False, fontsize=8.5, loc="upper left")  # same lines in both
     axes[0].set_ylabel("Spearman rho vs 2013 A375 array signature")
     fig.suptitle("Concordance with the A375 vemurafenib signature by line and dose",
                  fontsize=12)

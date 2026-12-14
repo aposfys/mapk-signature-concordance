@@ -37,6 +37,7 @@ def build_matrix(micro_tsv: str, tahoe_pq: str, cfg: dict) -> pd.DataFrame:
     """Contrasts x genes matrix of log2 fold changes, array row included."""
     tcfg = cfg["tahoe"]
     con = duckdb.connect()
+    enough_cells = "least(n_cells_trt, n_cells_ctrl) >= {}".format(int(cfg["min_cells"]))
     lines = ", ".join(
         f"'{c}'" for c in tcfg["braf_mutant_lines"] + tcfg["braf_wildtype_lines"]
     )
@@ -44,13 +45,13 @@ def build_matrix(micro_tsv: str, tahoe_pq: str, cfg: dict) -> pd.DataFrame:
         f"""WITH top_conc AS (
               SELECT drug, Cell_Name_Vevo AS cell, max(concentration) AS conc
               FROM read_parquet('{tahoe_pq}')
-              WHERE Cell_Name_Vevo IN ({lines}) GROUP BY 1,2)
+              WHERE Cell_Name_Vevo IN ({lines}) AND {enough_cells} GROUP BY 1,2)
             SELECT t.Cell_Name_Vevo AS cell, t.drug, t.gene_name,
                    avg(t.log2FoldChange) AS lfc
             FROM read_parquet('{tahoe_pq}') t
             JOIN top_conc c ON t.drug=c.drug AND t.Cell_Name_Vevo=c.cell
                            AND t.concentration=c.conc
-            WHERE t.log2FoldChange IS NOT NULL
+            WHERE t.log2FoldChange IS NOT NULL AND {enough_cells}
             GROUP BY 1,2,3"""
     ).fetch_df()
     df["contrast"] = df["cell"] + " | " + df["drug"]

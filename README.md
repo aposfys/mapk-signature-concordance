@@ -11,7 +11,7 @@ Rscript scripts/microarray/install_deps.R            # Bioconductor packages (R 
 python3 -m venv .venv && source .venv/bin/activate   # Python >= 3.12
 pip install -r requirements.txt
 snakemake --cores 4 --scheduler greedy   # or add --use-conda to provision R and Python
-pytest -q tests                          # checks the committed tables against the docs
+pytest -q tests                          # recomputes the quoted numbers from the committed tables
 ```
 
 `--scheduler greedy` avoids the x86-only CBC solver that PuLP ships for macOS,
@@ -37,36 +37,47 @@ whether the readout is sensitive in SK-MEL-2 at all.
 At the highest Tahoe dose (5 µM, against 10 µM in GSE42872), the three RAF
 inhibitors reach a median concordance of **rho = 0.300** with the array
 signature across nine contrasts in the BRAF-V600E lines, and **0.104** across
-three in the NRAS control. The control does not fail cleanly. Vemurafenib
-(0.104) and dabrafenib (0.061) show no signature in SK-MEL-2, but encorafenib
-reproduces it (**rho = 0.443**, empirical p = 0.0005, higher than seven of the
-nine BRAF-mutant values) and suppresses PROGENy MAPK activity (−10.40) more
-strongly than six of them. With three control contrasts the difference is not
-significant (one-sided Mann-Whitney p = 0.14).
+three in the NRAS control. The control fails cleanly for one drug of three.
+Dabrafenib shows no signature in SK-MEL-2 at any dose (rho −0.040, 0.040 and
+0.061). Vemurafenib shows none at 5 µM (0.104) but does at the two lower doses
+(0.214 and 0.356). Encorafenib reproduces the signature at 5 µM
+(**rho = 0.443**, empirical p = 0.0005, higher than seven of the nine
+BRAF-mutant values) and suppresses PROGENy MAPK activity (−10.40) more strongly
+than six of them.
 
-What the data support is narrower than a clean genotype split. Two of three RAF
-inhibitors lose the signature in the NRAS line, while MEK inhibitors suppress
-MAPK in both genotypes (median PROGENy −14.4 in BRAF-V600E, −20.4 in NRAS).
-Concordance does not rise steadily with dose in either genotype. Chemical
-similarity does not predict transcriptional response across the seven drugs
-(r = −0.16, p = 0.49), though that null leans on one inactive compound
-(see [RESULTS.md](docs/RESULTS.md)).
+The genotype difference is not established. A Mann-Whitney test over the twelve
+contrasts gives one-sided p = 0.14, and even that overstates the evidence,
+because the twelve are three drugs in four lines and only one line is the
+control. A single rho is also noisy. Twenty-four MEK-inhibitor contrasts were
+run on two plates, and the two rho values of one contrast differ by a median of
+0.06 and by as much as 0.33.
+
+What the data support is narrower than a clean genotype split. MEK inhibitors
+reproduce the signature and suppress MAPK in both genotypes (median PROGENy
+−14.4 in BRAF-V600E, −20.4 in NRAS), so the readout works in the control line.
+Concordance does not rise steadily with dose, and each dose sits on its own
+plate. Chemical similarity does not predict transcriptional response across the
+seven drugs (r = −0.31, Mantel p = 0.18), and that trend comes from one inactive
+compound (see [RESULTS.md](docs/RESULTS.md)).
 
 ![concordance](docs/figures/concordance.png)
 
 *Median Spearman rho against the A375 array signature for each line, dose and
 drug class. Each point pools up to three RAF or four MEK inhibitors, so the
 per-drug values in [RESULTS.md](docs/RESULTS.md) carry the genotype comparison.
-The RAF curves are not monotonic in C32 or LOX-IMVI.*
+The RAF points at 0.5 µM rest on two drugs. The encorafenib contrasts at that
+dose have one to three treated cells and are left out.*
 
 Tahoe's published statistics are not taken on trust. One contrast was rebuilt
-from the raw 337 GB expression matrix and re-tested with pyDESeq2, recovering
-their fold changes at **r = 0.968** with 100% sign agreement on significant
-genes, from a cell extraction that matches their control count exactly.
+from the raw 337 GB expression matrix and re-tested with pyDESeq2. The cell
+extraction matches Tahoe's counts exactly (1,407 control and 1,462 treated
+cells). Fold changes agree at **r = 0.968** on the genes Tahoe calls
+significant, with the same sign for every one, and at r = 0.815 over all
+24,599 comparable genes.
 
 The 89 GB pseudobulk table is clustered by cell line, so parquet footers alone
-locate the 79 shards (about 6.9 GB) that hold the four lines. These stream
-through one at a time and are filtered to a working set of about 95 MB.
+locate the 86 shards (about 7.5 GB) that hold the four lines. These stream
+through one at a time and are filtered to a working set of about 96 MB.
 
 ## Prior work
 
@@ -83,14 +94,15 @@ and an internal positive control. The designs are different and the results do n
 but anyone reading this should read CDRPipe first.
 
 The scope is small. One signature, one drug class, four cell lines, and a single NRAS
-control line with three RAF contrasts. The separation at 5 µM is suggestive, not
-significant, and it is not a demonstration that legacy signatures transfer in general.
+control line with three RAF contrasts. The separation at 5 µM is suggestive at
+most, one control line cannot test it, and it is not a demonstration that legacy
+signatures transfer in general.
 
 ## Docs
 
 - [RESULTS.md](docs/RESULTS.md) has the per-drug tables, figures and negative results
 - [pipeline.md](docs/pipeline.md) has the design rationale, methods and limitations
 - [RUNNING.md](docs/RUNNING.md) has requirements, environment traps and network dependencies
-- [docs/tables/](docs/tables) holds the result tables behind every number above
+- [docs/tables/](docs/tables) holds the tables behind the concordance, pathway and validation numbers
 
 MIT licensed.

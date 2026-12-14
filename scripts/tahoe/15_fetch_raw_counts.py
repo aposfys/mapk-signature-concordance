@@ -9,7 +9,8 @@ The raw table is 337 GB over 3388 shards, clustered by *plate* (not cell line,
 and row groups interleave cell lines, so predicate pushdown cannot skip them).
 One plate is therefore the smallest unit that can be scanned: shards are probed
 by footer to locate the plate, then streamed one at a time, filtered to the
-target cells, and deleted -- peak disk stays around one shard.
+target cells, and deleted -- peak disk stays around one shard. The shard where
+one plate ends and the next begins belongs to both and is scanned too.
 
 Cells are split into pseudo-replicates because DESeq2 needs within-group
 replication to estimate dispersion, and the contrast has one treated sample
@@ -21,11 +22,11 @@ Usage: 15_fetch_raw_counts.py <config_yaml> <out_counts_tsv> [n_pseudoreps]
 
 import shutil
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
 import duckdb
-import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import yaml
@@ -34,11 +35,14 @@ from huggingface_hub import HfFileSystem, hf_hub_download
 REPO = "tahoebio/Tahoe-100M"
 FS_BASE = f"datasets/{REPO}/data"
 N_SHARDS = 3388
-RNG = np.random.default_rng(0)
 
 
-def shard_plate(i: int, fs: HfFileSystem, retries: int = 4):
-    """Plate of shard i, read from the parquet footer only."""
+def shard_plates(i: int, fs: HfFileSystem, retries: int = 4) -> frozenset[str]:
+    """Plates present in shard i, read from the parquet footer only.
+
+    A footer that cannot be read raises: treating it as "another plate" would
+    end the boundary walk early and silently lose cells.
+    """
     path = f"{FS_BASE}/train-{i:05d}-of-{N_SHARDS:05d}.parquet"
     for attempt in range(retries):
         try:
@@ -46,44 +50,46 @@ def shard_plate(i: int, fs: HfFileSystem, retries: int = 4):
                 md = pq.ParquetFile(fh).metadata
                 names = [md.schema.column(j).name for j in range(md.num_columns)]
                 j = names.index("plate")
-                lo, hi = set(), set()
+                vals = set()
                 for g in range(md.num_row_groups):
                     st = md.row_group(g).column(j).statistics
-                    lo.add(st.min)
-                    hi.add(st.max)
-                vals = lo | hi
-                return vals.pop() if len(vals) == 1 else None
-        except Exception:
+                    vals.update((st.min, st.max))
+                return frozenset(vals)
+        except Exception as exc:
             if attempt == retries - 1:
-                return None
-            import time
-
+                raise RuntimeError(
+                    f"shard {i}: footer unreadable after {retries} attempts "
+                    f"({type(exc).__name__}: {exc}). Re-run; HuggingFace may be "
+                    "rate limiting."
+                ) from exc
             time.sleep(1.5 * (attempt + 1))
-    return None
+    raise AssertionError("unreachable")
 
 
 def locate_plate(plate: str, fs: HfFileSystem, stride: int = 64) -> list[int]:
-    """Contiguous shard run for one plate, via sparse probing then boundary walk."""
-    seen: dict[int, str] = {}
+    """Contiguous shard run for one plate, via sparse probing then boundary walk.
+
+    The run includes the shard at each end that the plate shares with its
+    neighbour. In the committed run that shard held 14 of the 1,462 treated
+    cells."""
+    seen: dict[int, frozenset[str]] = {}
     hit = None
     for i in range(0, N_SHARDS, stride):
-        p = shard_plate(i, fs)
-        if p:
-            seen[i] = p
-        if p == plate and hit is None:
+        seen[i] = shard_plates(i, fs)
+        if plate in seen[i] and hit is None:
             hit = i
         if i % (stride * 8) == 0:
             print(f"  probed shard {i}", flush=True)
     if hit is None:
         raise SystemExit(f"{plate} not found at stride {stride}; seen: "
-                         f"{sorted(set(seen.values()))}")
+                         f"{sorted(set().union(*seen.values()))}")
     run = [hit]
     for step in (-1, 1):
         i = hit + step
         while 0 <= i < N_SHARDS:
-            p = seen.get(i) or shard_plate(i, fs)
-            seen[i] = p
-            if p != plate:
+            if i not in seen:
+                seen[i] = shard_plates(i, fs)
+            if plate not in seen[i]:
                 break
             run.append(i)
             i += step
@@ -129,11 +135,10 @@ def main() -> None:
                     if attempt == 4:
                         raise SystemExit(
                             f"shard {idx} failed after 5 attempts: {exc}")
-                    import time
                     time.sleep(5 * (attempt + 1))
             tbl = con.execute(
                 f"""SELECT sample, genes, expressions FROM read_parquet('{local}')
-                    WHERE cell_line_id = '{cell_id}'
+                    WHERE cell_line_id = '{cell_id}' AND plate = '{plate}'
                       AND sample IN ({sample_list})"""
             ).to_arrow_table()
             Path(local).unlink(missing_ok=True)

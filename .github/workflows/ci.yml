@@ -3,21 +3,7 @@ name: ci
 on: [push, pull_request]
 
 jobs:
-  workflow-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Snakemake
-        run: pip install snakemake
-      - name: Lint workflow
-        run: snakemake --lint
-      - name: Validate DAG (dry run)
-        run: snakemake -n --cores 1
-
-  deps-resolve:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +14,9 @@ jobs:
         run: |
           pip install -r requirements.txt
           python -c "import decoupler, duckdb, rdkit, pydeseq2, scanpy, anndata"
+      - name: Lint workflow
+        run: snakemake --lint
+      - name: Validate DAG (dry run)
+        run: snakemake -n --cores 1
       - name: Tests
-        run: |
-          pip install pytest
-          pytest -q tests
+        run: pytest -q tests

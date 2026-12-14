@@ -2,9 +2,14 @@
 """Locate the Tahoe-100M pseudobulk shards belonging to specific cell lines.
 
 The pseudobulk_differential_expression config is 89 GB across 1026 shards, but
-it is clustered by cell line: each shard holds exactly one, in contiguous runs.
-Parquet footers carry per-column min/max statistics, so a shard's cell line can
+it is clustered by cell line, in contiguous runs of about 20 shards. Parquet
+footers carry per-column min/max statistics, so the cell lines in a shard can
 be read without downloading any row data.
+
+A shard at a run boundary holds the tail of one cell line and the head of the
+next. It belongs to both runs: 11_fetch_subset.py filters rows by cell line, so
+a boundary shard costs one extra download and loses nothing. Leaving those
+shards out drops whole contrasts.
 
 Two cost controls matter here. Scanning all 1026 footers with high concurrency
 trips HuggingFace rate limiting (HTTP 429) and stalls; and it is unnecessary,
@@ -29,13 +34,16 @@ COL = "Cell_Name_Vevo"
 N_SHARDS = 1026
 
 
-def read_cell_line(i: int, fs: HfFileSystem, retries: int = 5):
-    """Cell line of shard i, from the parquet footer only.
+def shard_cell_lines(i: int, fs: HfFileSystem, retries: int = 5) -> frozenset[str]:
+    """Cell lines present in shard i, from the parquet footer only.
 
-    Returns None when the shard is not single-cell-line. Statistics must be
-    checked across *every* row group, not just the first: shards at a run
-    boundary hold the tail of one cell line and the head of the next, and
-    trusting row group 0 alone silently pulls in a neighbouring line.
+    Statistics are read across *every* row group, not just the first: a shard
+    at a run boundary holds two cell lines, and row group 0 shows only one.
+    Min/max would hide a third line sitting between two others, which cannot
+    happen while runs are longer than one shard.
+
+    A footer that cannot be read raises. Returning "no cell line" instead would
+    end the boundary walk early and silently shorten the run.
     """
     path = f"{BASE}/train-{i:05d}-of-{N_SHARDS:05d}.parquet"
     for attempt in range(retries):
@@ -44,18 +52,55 @@ def read_cell_line(i: int, fs: HfFileSystem, retries: int = 5):
                 md = pq.ParquetFile(fh).metadata
                 names = [md.schema.column(j).name for j in range(md.num_columns)]
                 j = names.index(COL)
-                lo, hi = set(), set()
+                values = set()
                 for g in range(md.num_row_groups):
                     st = md.row_group(g).column(j).statistics
-                    lo.add(st.min)
-                    hi.add(st.max)
-                values = lo | hi
-                return values.pop() if len(values) == 1 else None
-        except Exception:
+                    values.update((st.min, st.max))
+                return frozenset(values)
+        except Exception as exc:
             if attempt == retries - 1:
-                return None
+                raise RuntimeError(
+                    f"shard {i}: footer unreadable after {retries} attempts "
+                    f"({type(exc).__name__}: {exc}). Re-run; HuggingFace may be "
+                    "rate limiting."
+                ) from exc
             time.sleep(1.5 * (attempt + 1))  # back off on 429
-    return None
+    raise AssertionError("unreachable")
+
+
+def map_runs(wanted, probed: dict, n_shards: int, lines_of) -> dict[str, list[int]]:
+    """Contiguous shard run of each wanted cell line, boundary shards included.
+
+    `probed` maps shard index to the cell lines found there by the sparse scan
+    and is filled in as the walk reads more shards. `lines_of(i)` reads one.
+    """
+    def lines(i: int) -> frozenset[str]:
+        if i not in probed:
+            probed[i] = lines_of(i)
+        return probed[i]
+
+    mapping: dict[str, list[int]] = {}
+    for start in sorted(probed):
+        for cell in sorted(probed[start] & set(wanted)):
+            if cell in mapping:
+                continue
+            run = [start]
+            for step in (-1, 1):
+                i = start + step
+                while 0 <= i < n_shards and cell in lines(i):
+                    run.append(i)
+                    i += step
+            mapping[cell] = sorted(run)
+
+    # A second run of the same line elsewhere would be missed by the walk.
+    for i, found in probed.items():
+        for cell in found & set(mapping):
+            if i not in mapping[cell]:
+                raise RuntimeError(
+                    f"{cell} also appears in shard {i}, outside its run "
+                    f"{mapping[cell][0]}..{mapping[cell][-1]}; runs are not contiguous."
+                )
+    return mapping
 
 
 def main() -> None:
@@ -71,49 +116,31 @@ def main() -> None:
     probes = list(range(0, N_SHARDS, stride))
     print(f"probing {len(probes)} of {N_SHARDS} shards (stride {stride})", flush=True)
 
-    seen: dict[int, str] = {}
+    probed: dict[int, frozenset[str]] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for n, (i, cell) in enumerate(
-            zip(probes, pool.map(lambda i: read_cell_line(i, fs), probes)), 1
+        for n, (i, found) in enumerate(
+            zip(probes, pool.map(lambda i: shard_cell_lines(i, fs), probes)), 1
         ):
-            if cell:
-                seen[i] = cell
+            probed[i] = found
             if n % 25 == 0:
                 print(f"  probed {n}/{len(probes)}", flush=True)
 
-    found = sorted({c for c in seen.values() if c in wanted})
-    missing = wanted - set(found)
-    print(f"located {len(found)}/{len(wanted)} requested lines: {found}")
-    if missing:
-        print(f"  NOT FOUND at this stride: {sorted(missing)}")
+    located = sorted(wanted & set().union(*probed.values()))
+    print(f"located {len(located)}/{len(wanted)} requested lines: {located}")
+    if len(located) < len(wanted):
+        print(f"  NOT FOUND at this stride: {sorted(wanted - set(located))}")
 
-    # Walk outward from each probe hit to find exact contiguous run boundaries.
-    def expand(start: int, cell: str) -> list[int]:
-        run = [start]
-        for step in (-1, 1):
-            i = start + step
-            while 0 <= i < N_SHARDS:
-                if seen.get(i) == cell or (
-                    i not in seen and read_cell_line(i, fs) == cell
-                ):
-                    seen[i] = cell
-                    run.append(i)
-                    i += step
-                else:
-                    break
-        return sorted(run)
-
-    mapping: dict[str, list[int]] = {}
-    for i, cell in sorted(seen.items()):
-        if cell in wanted and cell not in mapping:
-            mapping[cell] = expand(i, cell)
-            print(f"  {cell}: {len(mapping[cell])} shards "
-                  f"[{mapping[cell][0]}..{mapping[cell][-1]}]", flush=True)
+    mapping = map_runs(wanted, probed, N_SHARDS, lambda i: shard_cell_lines(i, fs))
+    for cell, run in mapping.items():
+        shared = sum(len(probed[i]) > 1 for i in run)
+        print(f"  {cell}: {len(run)} shards [{run[0]}..{run[-1]}], "
+              f"{shared} shared with a neighbouring line", flush=True)
 
     with open(out_path, "w") as fh:
         json.dump({"n_shards": N_SHARDS, "cell_lines": mapping,
-                   "probed": {str(k): v for k, v in sorted(seen.items())}}, fh, indent=2)
-    total = sum(len(v) for v in mapping.values())
+                   "probed": {str(k): sorted(v) for k, v in sorted(probed.items())}},
+                  fh, indent=2)
+    total = len({i for run in mapping.values() for i in run})
     print(f"\n{len(mapping)} cell lines, {total} shards (~{total * 0.087:.1f} GB) -> {out_path}")
 
 

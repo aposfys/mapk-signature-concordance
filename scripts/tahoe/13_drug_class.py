@@ -14,6 +14,7 @@ Usage: 13_drug_class.py <tahoe_parquet> <config_yaml> <out_tsv> <heatmap_png>
                         <scatter_png>
 """
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -27,7 +28,7 @@ import pandas as pd
 import yaml
 from scipy.cluster.hierarchy import dendrogram, linkage
 from scipy.spatial.distance import squareform
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import spearmanr
 
 
 def chemical_similarity(smiles: dict[str, str]) -> pd.DataFrame | None:
@@ -52,6 +53,23 @@ def chemical_similarity(smiles: dict[str, str]) -> pd.DataFrame | None:
     return pd.DataFrame(mat, index=names, columns=names)
 
 
+def mantel(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Pearson r between two similarity matrices, with an exact two-sided
+    permutation p.
+
+    The drug pairs share drugs, so they are not independent observations and
+    the ordinary p value for r is too small. The Mantel test relabels the drugs
+    of one matrix instead.
+    """
+    iu = np.triu_indices(len(a), 1)
+    obs = np.corrcoef(a[iu], b[iu])[0, 1]
+    # shortcut: every permutation is enumerated, fine up to about 9 drugs
+    # (9! = 362,880); sample permutations instead beyond that.
+    null = np.array([np.corrcoef(a[np.ix_(perm, perm)][iu], b[iu])[0, 1]
+                     for perm in itertools.permutations(range(len(a)))])
+    return float(obs), float(np.mean(np.abs(null) >= abs(obs) - 1e-12))
+
+
 def main() -> None:
     tahoe_pq, config_path, out_tsv, heatmap_png, scatter_png = sys.argv[1:6]
     with open(config_path) as fh:
@@ -61,19 +79,27 @@ def main() -> None:
     drug_class.update({d: "MEK" for d in tcfg["mek_inhibitors"]})
 
     con = duckdb.connect()
-    # One profile per drug: highest concentration, averaged over BRAF-V600E lines.
+    enough_cells = "least(n_cells_trt, n_cells_ctrl) >= {}".format(int(cfg["min_cells"]))
+    # One profile per drug: highest concentration, averaged over BRAF-V600E
+    # lines. Plates are averaged within a line first so that every line counts
+    # once, and a gene is kept only where all lines measured it.
+    n_lines = len(tcfg["braf_mutant_lines"])
     lines = ", ".join(f"'{c}'" for c in tcfg["braf_mutant_lines"])
     df = con.execute(
         f"""WITH top_conc AS (
               SELECT drug, Cell_Name_Vevo AS cell, max(concentration) AS conc
               FROM read_parquet('{tahoe_pq}')
-              WHERE Cell_Name_Vevo IN ({lines}) GROUP BY 1,2)
-            SELECT t.drug, t.gene_name, avg(t.log2FoldChange) AS lfc
-            FROM read_parquet('{tahoe_pq}') t
-            JOIN top_conc c ON t.drug=c.drug AND t.Cell_Name_Vevo=c.cell
-                           AND t.concentration=c.conc
-            WHERE t.log2FoldChange IS NOT NULL
-            GROUP BY 1,2"""
+              WHERE Cell_Name_Vevo IN ({lines}) AND {enough_cells} GROUP BY 1,2),
+            per_line AS (
+              SELECT t.drug, t.Cell_Name_Vevo AS cell, t.gene_name,
+                     avg(t.log2FoldChange) AS lfc
+              FROM read_parquet('{tahoe_pq}') t
+              JOIN top_conc c ON t.drug=c.drug AND t.Cell_Name_Vevo=c.cell
+                             AND t.concentration=c.conc
+              WHERE t.log2FoldChange IS NOT NULL AND {enough_cells}
+              GROUP BY 1,2,3)
+            SELECT drug, gene_name, avg(lfc) AS lfc
+            FROM per_line GROUP BY 1,2 HAVING count(*) = {n_lines}"""
     ).fetch_df()
 
     mat = df.pivot(index="gene_name", columns="drug", values="lfc").dropna()
@@ -129,11 +155,18 @@ def main() -> None:
             xs.append(chem.loc[a, b])
             ys.append(corr.loc[a, b])
             cls.append(drug_class.get(a) == drug_class.get(b))
-    r_p = pearsonr(xs, ys)
+    r, p_mantel = mantel(chem.loc[shared, shared].to_numpy(),
+                         corr.loc[shared, shared].to_numpy())
     r_s = spearmanr(xs, ys)
     print(f"  chemical vs transcriptomic similarity: "
-          f"pearson r={r_p.statistic:.3f} (p={r_p.pvalue:.3g}), "
+          f"pearson r={r:.3f} (Mantel p={p_mantel:.3g}, {len(shared)} drugs), "
           f"spearman rho={r_s.statistic:.3f}")
+    # Seven drugs is few enough for one compound to carry the result.
+    for left_out in shared:
+        rest = [d for d in shared if d != left_out]
+        r_loo, p_loo = mantel(chem.loc[rest, rest].to_numpy(),
+                              corr.loc[rest, rest].to_numpy())
+        print(f"    without {left_out:<12} r={r_loo:+.3f} (Mantel p={p_loo:.3g})")
 
     fig, ax = plt.subplots(figsize=(7, 5.5))
     xs, ys, cls = np.array(xs), np.array(ys), np.array(cls)
@@ -142,8 +175,7 @@ def main() -> None:
                alpha=0.85)
     ax.set_xlabel("Chemical similarity (Tanimoto, Morgan r=2)")
     ax.set_ylabel("Transcriptomic similarity (Spearman rho)")
-    ax.set_title(f"Structure vs response  (r = {r_p.statistic:.2f}, "
-                 f"p = {r_p.pvalue:.2g})")
+    ax.set_title(f"Structure vs response  (r = {r:.2f}, Mantel p = {p_mantel:.2g})")
     ax.legend(frameon=False)
     fig.tight_layout()
     fig.savefig(scatter_png, dpi=150)

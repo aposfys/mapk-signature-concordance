@@ -5,7 +5,6 @@
 geo_series: GSE42872
 annotation_pkg: hugene10sttranscriptcluster.db
 contrast:
-  name: vemurafenib_vs_control
   case_regex: "vemurafenib|PLX4032|PLX-4032"
   control_regex: "control|vehicle|DMSO"
 
@@ -38,6 +37,11 @@ heatmap_top_n: 50
 
 # Size of the ranked signature used for concordance scoring.
 signature_size: 200
+
+# A Tahoe contrast needs at least this many treated and this many control cells
+# to be used. Tahoe publishes DESeq2 statistics for contrasts with one treated
+# cell; three encorafenib 0.5 uM contrasts here have one to three.
+min_cells: 50
 
 # ---------------------------------------------------------------------------
 # Independent check of Tahoe's published pseudobulk statistics.

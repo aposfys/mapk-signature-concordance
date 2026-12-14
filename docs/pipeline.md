@@ -25,9 +25,9 @@ The arms are therefore these.
 
 All four are skin melanoma, so tissue is held constant and the contrast is
 driver genotype. Concordance in the positive arm is only interpretable *because*
-the negative arm can fail. In the data it fails for vemurafenib and dabrafenib but
-not for encorafenib (see [RESULTS.md](RESULTS.md)), and with one control line and
-three RAF contrasts the genotype difference is not significant.
+the negative arm can fail. In the data it fails at every dose for dabrafenib, at
+5 µM only for vemurafenib, and not for encorafenib (see [RESULTS.md](RESULTS.md)).
+With one control line the genotype difference cannot be tested.
 
 Hs 695T is BRAF-V600E in Tahoe's cell-line table but carries no perturbation
 data in the pseudobulk release, so it could not be used. RPMI-7951 replaced it.
@@ -48,29 +48,28 @@ Seven MAPK-pathway drugs are used, in two chemically distinct classes acting at
 adjacent nodes: **RAF inhibitors** (vemurafenib, dabrafenib, encorafenib) and
 **MEK inhibitors** (trametinib, cobimetinib, binimetinib, TAK-733).
 
-## Getting 7 GB out of 89 GB
+## Getting 7.5 GB out of 89 GB
 
 The pseudobulk table is 89 GB across 1026 parquet shards, and the raw expression
 matrix is 337 GB, and neither fits the 104 GB available. But the table is
-*clustered by cell line*: each shard holds exactly one, in contiguous runs of
-about 20.
+*clustered by cell line*, in contiguous runs of about 20 shards.
 
 `10_map_shards.py` exploits this. Parquet footers carry per-column min/max
-statistics, so a shard's cell line can be read without fetching any row data.
-Scanning all 1026 footers at high concurrency trips HuggingFace rate limiting
-(HTTP 429), and is unnecessary given contiguous runs. So it probes every 8th
-shard (129 reads) and then walks outward from each hit to find exact run
-boundaries. The four melanoma lines resolve to 79 shards, about 6.9 GB.
+statistics, so the cell lines in a shard can be read without fetching any row
+data. Scanning all 1026 footers at high concurrency trips HuggingFace rate
+limiting (HTTP 429), and is unnecessary given contiguous runs. So it probes
+every 8th shard (129 reads) and then walks outward from each hit to find exact
+run boundaries. The four melanoma lines resolve to 86 shards, about 7.5 GB.
 
-A shard at a run boundary holds the tail of one line and the head of the next.
-The mapper treats such shards as not belonging to either line and leaves them
-out, although `11_fetch_subset.py` filters on cell line and could use them. This
-drops some 0.05 µM contrasts for SK-MEL-2 and LOX-IMVI (see
-[Limitations](#limitations)).
+A shard at a run boundary holds the tail of one line and the head of the next,
+and it belongs to both runs. Seven of the 86 shards are of this kind. An earlier
+version of the mapper left them out, which lost six plate-level contrasts for
+SK-MEL-2 and LOX-IMVI (dabrafenib, encorafenib and one binimetinib plate at
+0.05 µM in each line). `tests/test_map_shards.py` now covers the boundary case.
 
 `11_fetch_subset.py` then downloads one shard at a time, filters it to the seven
-drugs, and deletes it before the next, so peak disk stays around 90 MB rather
-than 7 GB. The filtered working set is about 95 MB.
+drugs and four lines, and deletes it before the next, so peak disk stays near
+one shard rather than 7.5 GB. The filtered working set is about 96 MB.
 
 ## Analysis
 
@@ -78,8 +77,8 @@ than 7 GB. The filtered working set is about 95 MB.
 |---|---|---|
 | Array preprocessing | `microarray/02–03` | oligo probe-level model (NUSE/RLE), RMA |
 | Array DE | `microarray/04` | limma moderated t-tests, BH correction |
-| Concordance | `tahoe/12` | Spearman rho vs reference signature, empirical null from 2000 size-matched random gene sets |
-| Drug class | `tahoe/13` | drug × drug Spearman over pseudobulk log2FC, and Tanimoto similarity over Morgan fingerprints (RDKit) from Tahoe SMILES |
+| Concordance | `tahoe/12` | Spearman rho vs reference signature per plate, empirical null from 2000 size-matched random gene sets, Benjamini-Hochberg q over all scored rows |
+| Drug class | `tahoe/13` | drug × drug Spearman over pseudobulk log2FC, Tanimoto similarity over Morgan fingerprints (RDKit) from Tahoe SMILES, exact Mantel permutation test between the two |
 | Pathway activity | `tahoe/14` | decoupler 2.2 univariate linear model over PROGENy footprints and CollecTRI regulons |
 | Validation | `tahoe/15–16` | one contrast rebuilt from raw cells, pseudo-replicated, re-tested with pyDESeq2 against Tahoe's published values |
 
@@ -89,6 +88,20 @@ distribution, while microarray output is continuous log-intensity. Running DESeq
 pyDESeq2) on array data would be a category error, and limma is the correct
 choice there. Tahoe's pseudobulk statistics are already DESeq2 output, which is
 correct for counts.
+
+**Which Tahoe contrasts are used.** A contrast needs at least 50 treated and 50
+control cells (`min_cells`). Tahoe publishes DESeq2 statistics for contrasts
+with a single treated cell, and three encorafenib contrasts at 0.5 µM fall
+under the floor. Binimetinib and trametinib were run on two plates per dose.
+`12_signature_compare.py` scores each plate on its own, reports the spread
+between the two, and averages the two rho values for the summary and the figure.
+`13_drug_class.py` and `14_pathway_activity.py` average the two plates' fold
+changes.
+
+**What the empirical null is.** Random gene sets of the signature's size,
+drawn from the same contrast. It tests rho against gene sets with no relation to
+the signature. It does not preserve gene-gene correlation, so it is about as
+strict as the ordinary Spearman p value.
 
 **Why PROGENy rather than GO over-representation.** ORA on a thresholded gene
 list discards both the ranking and the direction of change. PROGENy infers
@@ -107,7 +120,7 @@ matrix and re-tested independently.
 The raw table is 337 GB over 3388 shards and is clustered by *plate*, not cell
 line. Row groups interleave cell lines, so predicate pushdown cannot skip them.
 One plate is therefore the smallest scannable unit. `15_fetch_raw_counts.py`
-locates plate3 by footer reads (147 shards, ~15 GB), streams them one at a time,
+locates plate3 by footer reads (148 shards, ~15 GB), streams them one at a time,
 keeps only C32 cells from the treated and plate-matched DMSO samples, and deletes
 each shard before the next.
 
@@ -115,7 +128,7 @@ DESeq2 needs within-group replication to estimate dispersion, and the contrast i
 one treated sample against two controls, so cells are split into three
 pseudo-replicates per group. This approximates Tahoe's own aggregation rather
 than reproducing it exactly, which is why agreement is assessed by correlation
-rather than by identity.
+rather than by identity. Only the fold changes of the rerun are used.
 
 ## A note on the TF-activity result
 
@@ -139,22 +152,28 @@ inference discriminates and TF-regulon inference does not.
 - The reference and test arms use different cell lines. Genotype and tissue are
   matched, but line-specific effects cannot be separated from platform effects.
   The negative control only partly bounds this. It is a single line with three
-  RAF contrasts, and under encorafenib it reproduces the signature (rho 0.443).
+  RAF inhibitors, and only dabrafenib fails in it at every dose.
+- The unit of replication for genotype is the cell line, three against one. The
+  twelve top-dose contrasts are not independent, and the Mann-Whitney p value
+  over them is descriptive.
+- Dose is confounded with plate. Each RAF dose was run on one plate with its own
+  DMSO controls, so a dose trend cannot be told from a plate effect. Where the
+  same contrast exists on two plates, rho differs by a median of 0.06 and by up
+  to 0.33.
 - Tahoe pseudobulk DE is used as published for all but one contrast, which was
-  re-derived from raw cells and reproduced it (r = 0.968 on Tahoe-significant
-  genes, see [RESULTS.md](RESULTS.md#tahoes-published-statistics-reproduce)).
-  The other contrasts are not individually verified, since each would cost
-  another plate scan of about 15 GB.
+  re-derived from raw cells and reproduced it (see
+  [RESULTS.md](RESULTS.md#tahoes-published-statistics-reproduce)). The other
+  contrasts are not individually verified, since each would cost another plate
+  scan of about 15 GB.
 - Concentrations differ between the two sources. The highest available Tahoe
   concentration (5 µM) is used, which is not dose-matched to GSE42872's 10 µM.
-- `10_map_shards.py` leaves out run-boundary shards, so some 0.05 µM contrasts
-  for SK-MEL-2 and LOX-IMVI are missing, most of them RAF inhibitors. Fixing it needs another
-  shard fetch and has not been done. The 5 µM comparison is unaffected.
-- No minimum cell count is applied. The encorafenib 0.5 µM contrasts in the three
-  BRAF-V600E lines rest on very few treated cells and still feed the dose curves.
-- Where a contrast was run on two plates (binimetinib and trametinib),
-  `12_signature_compare.py` keeps one plate's values per gene while
-  `13_drug_class.py` and `14_pathway_activity.py` average them.
+- Encorafenib has no usable 0.5 µM contrast in any of the four lines. Three have
+  one to three treated cells and are left out, and Tahoe publishes none for
+  SK-MEL-2.
+- TAK-733 shows no MAPK suppression in any line at 5 µM and little concordance
+  at any dose, so every MEK-class summary includes one inactive compound.
+- The array signature collapses probes to genes by largest |log2FC|, while the
+  pathway step keeps the probe with the smallest adjusted p value.
 
 ## References
 

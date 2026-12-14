@@ -45,7 +45,9 @@ def main() -> None:
             f"Available (first 20): {sorted(available)[:20]}"
         )
 
-    targets = [(c, i) for c in lines for i in available[c]]
+    # A boundary shard can sit in two requested runs; fetch it once, since the
+    # cell-line filter below already keeps every requested line it holds.
+    targets = sorted({i for c in lines for i in available[c]})
     print(f"{len(lines)} cell lines -> {len(targets)} shards to scan")
 
     cache = Path("data/tahoe_cache")
@@ -57,7 +59,7 @@ def main() -> None:
     writer = None
     kept = 0
     try:
-        for n, (cell, idx) in enumerate(targets, 1):
+        for n, idx in enumerate(targets, 1):
             fname = f"{BASE}/train-{idx:05d}-of-{n_shards:05d}.parquet"
             local = hf_hub_download(
                 repo, fname, repo_type="dataset", local_dir=str(cache)
@@ -78,7 +80,7 @@ def main() -> None:
                 writer.write_table(tbl)
                 kept += tbl.num_rows
             print(
-                f"  [{n}/{len(targets)}] {cell} shard {idx}: +{tbl.num_rows:,} rows"
+                f"  [{n}/{len(targets)}] shard {idx}: +{tbl.num_rows:,} rows"
                 f" (total {kept:,})",
                 flush=True,
             )

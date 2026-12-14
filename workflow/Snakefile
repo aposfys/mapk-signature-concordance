@@ -1,10 +1,18 @@
 configfile: "config/config.yaml"
 
-# Reference arm (R/Bioconductor) runs with the host R install by default; pass
-# --use-conda to provision workflow/envs/r-microarray.yaml instead. The Tahoe
-# arm is pure Python and uses whichever interpreter invokes Snakemake.
+# Both arms run with the host R and Python by default. Pass --use-conda to
+# provision workflow/envs/r-microarray.yaml and workflow/envs/python-tahoe.yaml
+# instead.
 R_ENV = "envs/r-microarray.yaml"
 PY_ENV = "envs/python-tahoe.yaml"
+
+# The three download rules take the config values they use as params, not the
+# config file as an input. Editing an analysis setting such as signature_size
+# then re-runs the analysis only, instead of streaming 22 GB again.
+CONFIG = "config/config.yaml"
+TAHOE_LINES = (config["tahoe"]["braf_mutant_lines"]
+               + config["tahoe"]["braf_wildtype_lines"])
+TAHOE_DRUGS = config["tahoe"]["raf_inhibitors"] + config["tahoe"]["mek_inhibitors"]
 
 MICRO = "results/microarray"
 TAHOE = "results/tahoe"
@@ -37,6 +45,7 @@ rule all:
         f"{CMP}/figures/tf_activity.png",
         # -- independent check of Tahoe's published statistics ----------------
         f"{VAL}/deseq2_concordance.tsv",
+        f"{VAL}/deseq2_concordance_summary.tsv",
         f"{VAL}/figures/deseq2_validation.png",
 
 
@@ -152,33 +161,35 @@ rule tahoe_map_shards:
 
     Reads parquet footers only, so this costs kilobytes rather than the 89 GB
     the full table would."""
-    input:
-        config="config/config.yaml",
     output:
         shard_map="data/meta/tahoe_shard_map.json",
+    params:
+        lines=TAHOE_LINES,
     log:
         "logs/tahoe_map_shards.log",
     conda:
         PY_ENV
     shell:
-        "python scripts/tahoe/10_map_shards.py {input.config} {output.shard_map}"
+        f"python scripts/tahoe/10_map_shards.py {CONFIG} {{output.shard_map}}"
         " 8 4 > {log} 2>&1"
 
 
 rule tahoe_fetch:
     """Download only the mapped shards, filter to MAPK-pathway drugs, and
-    delete each shard before the next -- peak disk stays ~90 MB."""
+    delete each shard before the next -- peak disk stays near one shard."""
     input:
         shard_map="data/meta/tahoe_shard_map.json",
-        config="config/config.yaml",
     output:
         parquet=f"{TAHOE}/mapk_de.parquet",
+    params:
+        lines=TAHOE_LINES,
+        drugs=TAHOE_DRUGS,
     log:
         "logs/tahoe_fetch.log",
     conda:
         PY_ENV
     shell:
-        "python scripts/tahoe/11_fetch_subset.py {input.shard_map} {input.config}"
+        f"python scripts/tahoe/11_fetch_subset.py {{input.shard_map}} {CONFIG}"
         " {output.parquet} > {log} 2>&1"
 
 
@@ -256,18 +267,17 @@ rule validate_fetch_counts:
     lines so pushdown cannot skip them; one plate (~15 GB) is the smallest unit
     that can be scanned. Shards stream one at a time and are deleted after
     filtering."""
-    input:
-        config="config/config.yaml",
     output:
         counts=f"{VAL}/raw_counts.tsv",
     params:
+        validation=config["validation"],
         n_reps=config["validation"]["n_pseudoreps"],
     log:
         "logs/validate_fetch_counts.log",
     conda:
         PY_ENV
     shell:
-        "python scripts/tahoe/15_fetch_raw_counts.py {input.config} {output.counts}"
+        f"python scripts/tahoe/15_fetch_raw_counts.py {CONFIG} {{output.counts}}"
         " {params.n_reps} > {log} 2>&1"
 
 
@@ -280,6 +290,7 @@ rule validate_deseq2:
         config="config/config.yaml",
     output:
         tsv=f"{VAL}/deseq2_concordance.tsv",
+        summary=f"{VAL}/deseq2_concordance_summary.tsv",
         png=f"{VAL}/figures/deseq2_validation.png",
     log:
         "logs/validate_deseq2.log",
