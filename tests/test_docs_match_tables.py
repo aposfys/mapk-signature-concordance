@@ -93,6 +93,12 @@ def test_mapk_class_medians(mapk):
         assert num(med.loc[("MEK", geno), "median"], 1) in README
 
 
+def test_tf_table_holds_scores_not_the_outage_placeholder():
+    prog = pd.read_csv(TABLES / "pathway_activity.tsv", sep="\t", index_col=0)
+    tf = pd.read_csv(TABLES / "tf_activity.tsv", sep="\t", index_col=0)
+    assert list(tf.index) == list(prog.index)
+
+
 def test_validation_summary():
     v = pd.read_csv(TABLES / "deseq2_concordance_summary.tsv", sep="\t", index_col=0)
     sig, everything = v.loc["Tahoe-significant"], v.loc["all genes"]

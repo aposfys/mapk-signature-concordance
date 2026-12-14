@@ -44,9 +44,15 @@ pd <- pd[gsm, , drop = FALSE]
 meta_cols <- grepl("^(title|source|characteristics)", colnames(pd))
 meta_text <- apply(pd[, meta_cols, drop = FALSE], 1, paste, collapse = " | ")
 
-group <- ifelse(grepl(case_rx, meta_text, ignore.case = TRUE), "case",
-         ifelse(grepl(control_rx, meta_text, ignore.case = TRUE), "control",
-                NA_character_))
+is_case    <- grepl(case_rx, meta_text, ignore.case = TRUE)
+is_control <- grepl(control_rx, meta_text, ignore.case = TRUE)
+both <- is_case & is_control
+if (any(both)) {
+  stop("Both group patterns match:\n",
+       paste(sprintf("  %s: %s", gsm[both], meta_text[both]), collapse = "\n"),
+       "\nAdjust contrast regexes in config/config.yaml.")
+}
+group <- ifelse(is_case, "case", ifelse(is_control, "control", NA_character_))
 if (anyNA(group)) {
   stop("Could not assign a group to:\n",
        paste(sprintf("  %s: %s", gsm[is.na(group)], meta_text[is.na(group)]),

@@ -37,8 +37,23 @@ snakemake --cores 4 --scheduler greedy --use-conda
 The Python environment carries the same pins as `requirements.txt`. The R
 environment does not solve natively on Apple silicon, because Bioconda has no
 osx-arm64 build of `bioconductor-oligo`. It does solve for Linux x86-64 and for
-Intel macOS (`CONDA_SUBDIR=osx-64`, under Rosetta). Otherwise install R and run
-`install_deps.R` as above.
+Intel macOS (`CONDA_SUBDIR=osx-64`, under Rosetta).
+
+On Apple silicon without Rosetta, take R and a compiler from conda-forge and let
+`install_deps.R` build the Bioconductor packages from source. The build takes
+about 15 minutes.
+
+```bash
+conda create -n mapk-r -c conda-forge r-base=4.5 c-compiler cxx-compiler \
+    r-biocmanager r-statmod r-ggplot2 r-ggrepel r-pheatmap r-ff r-rsqlite \
+    r-data.table r-curl r-httr r-xml2 r-readr r-dplyr r-tidyr r-r.utils \
+    r-rentrez r-matrixstats r-foreach r-iterators r-png
+conda activate mapk-r
+Rscript scripts/microarray/install_deps.R
+```
+
+Then activate the virtualenv on top and run Snakemake as in Setup. With R 4.5.3
+and Bioconductor 3.22 this route reproduces the committed tables byte for byte.
 
 ## What a full run does
 
@@ -79,7 +94,10 @@ Five resources are fetched at run time and can fail independently.
 CollecTRI is the one that actually broke during development. Zenodo returned a
 504 mid-run and took the completed PROGENy results down with it. The TF step now
 falls back to DoRothEA and, failing that, warns and continues rather than
-discarding pathway output.
+discarding pathway output. Snakemake counts the placeholder it writes as a
+finished output, so repeat the rule once the host is back with
+`snakemake --cores 4 --scheduler greedy --forcerun pathway_activity`. A test
+keeps a placeholder out of `docs/tables/`.
 
 **HuggingFace rate limiting.** Shard-footer reads at concurrency ≥ 8 trip HTTP
 429, and the retry backoff makes the scan slower than serial. `10_map_shards.py`
